@@ -21896,6 +21896,13 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       add_keyframe(tool_name, input_name, time, value) -> {success}
       get_keyframes(tool_name, input_name) -> {keyframes}
       delete_keyframe(tool_name, input_name, time) -> {success}
+      set_keyframes(tool_name, input_name, keyframes) -> {keyframes}
+        keyframes: [{frame, value, lh?: [dTime, dValue], rh?: [dTime, dValue]}]. Sets a
+        whole Bezier curve (values + relative handles) and removes any stray keys not in
+        the set. The only way to author smooth eases — add_keyframe writes linear keys.
+      smooth_keyframes(tool_name, input_name, ends_flat?) -> {keyframes}
+        Recompute smooth tangents in place (Catmull-Rom interior, flat/eased ends);
+        frames and values are unchanged.
       get_comp_info() -> {name, tool_count, attrs}
       get_position(tool_name) -> {tool_name, x, y}  — read a node's FlowView position
       set_position(tool_name, x, y) -> {success, x, y, readback}  — move a node
@@ -22194,8 +22201,97 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
             inp = tool[p["input_name"]]
             if not inp:
                 return _err(f"Input '{p['input_name']}' not found on tool '{p['tool_name']}'")
-            inp.RemoveKeyFrame(p["time"])
+            # The keyframe lives on the BezierSpline MODIFIER driving this input,
+            # not on the Input itself. inp.RemoveKeyFrame() does not exist (it is
+            # None -> 'NoneType not callable'); the modifier's DeleteKeyFrames does.
+            conn = inp.GetConnectedOutput()
+            if conn is None:
+                return _err(f"Input '{p['input_name']}' is not animated (no spline modifier to delete from)")
+            conn.GetTool().DeleteKeyFrames(p["time"])
             return _ok()
+        finally:
+            comp.Unlock()
+
+    elif action == "set_keyframes":
+        # Set a whole keyframe curve (values + Bezier handles) in one call, and
+        # reliably remove any pre-existing keys not in the new set.
+        #   keyframes: [ {frame, value, lh?: [dTime, dValue], rh?: [dTime, dValue]}, ... ]
+        # Handles are RELATIVE offsets {dTime, dValue} from the key (Fusion's live
+        # convention). Omit lh/rh for an endpoint or a flat key. This is the only
+        # way to author smooth Bezier eases via scripting — add_keyframe writes
+        # linear keys with no tangent control.
+        tool = comp.FindTool(p["tool_name"])
+        if not tool:
+            return _err(f"Tool '{p['tool_name']}' not found")
+        kfs = p.get("keyframes")
+        if not isinstance(kfs, list) or not kfs:
+            return _err("set_keyframes requires non-empty params.keyframes list")
+        comp.Lock()
+        try:
+            inp = tool[p["input_name"]]
+            if not inp:
+                return _err(f"Input '{p['input_name']}' not found on tool '{p['tool_name']}'")
+            if inp.GetConnectedOutput() is None:
+                tool.AddModifier(p["input_name"], p.get("modifier", "BezierSpline"))
+            modifier = inp.GetConnectedOutput().GetTool()
+            table, want = {}, set()
+            for kf in kfs:
+                f = float(kf["frame"])
+                want.add(f)
+                entry = {1: kf["value"]}
+                if kf.get("lh") is not None:
+                    entry["LH"] = {1: kf["lh"][0], 2: kf["lh"][1]}
+                if kf.get("rh") is not None:
+                    entry["RH"] = {1: kf["rh"][0], 2: kf["rh"][1]}
+                table[f] = entry
+            modifier.SetKeyFrames(table, True)
+            # SetKeyFrames(replace) is unreliable about deleting absent keys, so
+            # explicitly remove any stray frames not in the requested set.
+            for f in list(modifier.GetKeyFrames().keys()):
+                if float(f) not in want:
+                    modifier.DeleteKeyFrames(float(f))
+            return {"keyframes": sorted(modifier.GetKeyFrames().keys())}
+        finally:
+            comp.Unlock()
+
+    elif action == "smooth_keyframes":
+        # Recompute smooth tangents on an existing animated input WITHOUT changing
+        # any frame/value: Catmull-Rom handles for interior keys, flat (or slope-
+        # matched) tangents at the ends. Fixes linear/auto-junk handles in place.
+        tool = comp.FindTool(p["tool_name"])
+        if not tool:
+            return _err(f"Tool '{p['tool_name']}' not found")
+        inp = tool[p["input_name"]] if tool else None
+        if not inp or inp.GetConnectedOutput() is None:
+            return _err(f"Input '{p['input_name']}' is not animated")
+        modifier = inp.GetConnectedOutput().GetTool()
+        kfs = modifier.GetKeyFrames()
+        frames = sorted(kfs.keys())
+        vals = {f: kfs[f][1] for f in frames}
+        ends_flat = p.get("ends_flat", True)
+        n = len(frames)
+        new = {}
+        for i, f in enumerate(frames):
+            entry = {1: vals[f]}
+            if 0 < i < n - 1:
+                slope = (vals[frames[i + 1]] - vals[frames[i - 1]]) / (frames[i + 1] - frames[i - 1])
+            elif i == 0 and n > 1:
+                slope = 0.0 if ends_flat else (vals[frames[1]] - vals[f]) / (frames[1] - f)
+            elif i == n - 1 and n > 1:
+                slope = 0.0 if ends_flat else (vals[f] - vals[frames[i - 1]]) / (f - frames[i - 1])
+            else:
+                slope = 0.0
+            if i > 0:
+                left = (f - frames[i - 1]) / 3.0
+                entry["LH"] = {1: -left, 2: -slope * left}
+            if i < n - 1:
+                right = (frames[i + 1] - f) / 3.0
+                entry["RH"] = {1: right, 2: slope * right}
+            new[f] = entry
+        comp.Lock()
+        try:
+            modifier.SetKeyFrames(new, True)
+            return {"keyframes": sorted(modifier.GetKeyFrames().keys())}
         finally:
             comp.Unlock()
 
@@ -22357,6 +22453,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
         "connect","disconnect","get_inputs","get_outputs",
         "set_input","get_input","set_attrs","get_attrs",
         "add_keyframe","get_keyframes","delete_keyframe",
+        "set_keyframes","smooth_keyframes",
         "get_comp_info","set_frame_range","get_frame_range","render",
         "start_undo","end_undo",
         "get_position","set_position","copy_tool","auto_arrange",
